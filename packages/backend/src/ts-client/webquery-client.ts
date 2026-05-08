@@ -99,14 +99,9 @@ export class WebQueryClient {
     return Object.keys(cleaned).length > 0 ? cleaned : undefined;
   }
 
-  // Test connection
-  async testConnection(): Promise<boolean> {
-    try {
-      await this.execute(0, 'version');
-      return true;
-    } catch {
-      return false;
-    }
+  // Verify that the remote WebQuery endpoint is reachable and accepts commands.
+  async testConnection(): Promise<any> {
+    return this.execute(0, 'version');
   }
 
   // Destroy the HTTP agent, closing all keep-alive sockets.

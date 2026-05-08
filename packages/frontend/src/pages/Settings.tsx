@@ -204,7 +204,10 @@ function ConnectionsTab() {
               <div className="flex items-center gap-1 pt-2">
                 <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => testServer.mutate(server.id, {
                   onSuccess: () => toast.success('Connection successful'),
-                  onError: () => toast.error('Connection failed'),
+                  onError: (err: any) => {
+                    const msg = err?.response?.data?.details || err?.response?.data?.error || 'Connection failed';
+                    toast.error(msg);
+                  },
                 })}>
                   <TestTube className="h-3 w-3 mr-1" /> Test
                 </Button>
