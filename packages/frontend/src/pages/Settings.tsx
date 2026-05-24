@@ -125,6 +125,19 @@ function AccountTab() {
   );
 }
 
+type ApiError = {
+  response?: {
+    data?: {
+      details?: unknown;
+      error?: unknown;
+    };
+  };
+  message?: string;
+};
+
+const errorMessage = (...values: unknown[]) =>
+  values.find((value): value is string => typeof value === 'string' && value.length > 0);
+
 function ConnectionsTab() {
   const qc = useQueryClient();
   const { data: servers, isLoading } = useQuery({ queryKey: ['servers'], queryFn: serversApi.list });
@@ -204,9 +217,9 @@ function ConnectionsTab() {
               <div className="flex items-center gap-1 pt-2">
                 <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => testServer.mutate(server.id, {
                   onSuccess: () => toast.success('Connection successful'),
-                  onError: (err: any) => {
-                    const msg = err?.response?.data?.details || err?.response?.data?.error || 'Connection failed';
-                    toast.error(msg);
+                  onError: (err: ApiError) => {
+                    const data = err.response?.data;
+                    toast.error(errorMessage(data?.details, data?.error, err.message) ?? 'Connection failed');
                   },
                 })}>
                   <TestTube className="h-3 w-3 mr-1" /> Test
