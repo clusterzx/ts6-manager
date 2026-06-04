@@ -2,13 +2,13 @@ import type { PrismaClient } from '../../generated/prisma/index.js';
 import { VoiceBotManager } from './voice-bot-manager.js';
 import type { VoiceBot } from './voice-bot.js';
 import type { QueueItem } from './playlist/queue.js';
-import { downloadYouTube } from './audio/youtube.js';
+import { downloadYouTube } from './audio/youtube.js'; import { resolveSpotifyInput, findBestYouTubeForSpotify } from './audio/spotify.js';
 
 const MUSIC_DIR = process.env.MUSIC_DIR || '/data/music';
 const CMD_PREFIX = '!';
 
 const MUSIC_COMMANDS = new Set([
-  'radio', 'play', 'stop', 'pause', 'skip', 'next', 'prev',
+  'radio', 'play', 'spotify', 'stop', 'pause', 'skip', 'next', 'prev',
   'vol', 'volume', 'np', 'nowplaying', 'queue', 'add',
   'stream', 'stopstream', 'viewers',
 ]);
@@ -74,7 +74,11 @@ export class MusicCommandHandler {
         case 'play':
           await this.handlePlay(bot, userClid, args);
           break;
-        case 'stop':
+        
+        case 'spotify':
+          await this.handleSpotify(bot, userClid, args);
+          break;
+case 'stop':
           this.handleStop(bot, userClid);
           break;
         case 'pause':
@@ -176,7 +180,102 @@ export class MusicCommandHandler {
     this.reply(bot, userClid, `Now playing: ${station.name}`);
   }
 
-  private async handlePlay(bot: VoiceBot, userClid: number, args: string): Promise<void> {
+  
+  private async handleSpotify(bot: VoiceBot, userClid: number, args: string): Promise<void> {
+    if (!args) {
+      this.reply(bot, userClid, 'Usage: !spotify <spotify-track-or-album-url>');
+      return;
+    }
+
+    if (!process.env.SPOTIFY_CLIENT_ID || !process.env.SPOTIFY_CLIENT_SECRET) {
+      this.reply(bot, userClid, 'Spotify is not configured: SPOTIFY_CLIENT_ID/SPOTIFY_CLIENT_SECRET missing.');
+      return;
+    }
+
+    this.reply(bot, userClid, 'Resolving Spotify URL...');
+
+    const resolved = await resolveSpotifyInput(args);
+
+    if (!resolved.tracks.length) {
+      this.reply(bot, userClid, 'No playable Spotify tracks found.');
+      return;
+    }
+
+    const maxAlbumTracks = Math.max(
+      1,
+      Number(process.env.SPOTIFY_MAX_ALBUM_TRACKS || 50),
+    );
+
+    const tracks = resolved.tracks.slice(0, maxAlbumTracks);
+
+    if (resolved.type === 'album') {
+      this.reply(
+        bot,
+        userClid,
+        `Album: ${resolved.name} | Tracks: ${tracks.length}${resolved.tracks.length > tracks.length ? `/${resolved.tracks.length}` : ''}`,
+      );
+    }
+
+    let success = 0;
+
+    for (let i = 0; i < tracks.length; i++) {
+      const track = tracks[i];
+
+      try {
+        this.reply(
+          bot,
+          userClid,
+          `[${i + 1}/${tracks.length}] Searching: ${track.artist} - ${track.title}`,
+        );
+
+        const yt = await findBestYouTubeForSpotify(track);
+        const ytUrl = `https://www.youtube.com/watch?v=${yt.id}`;
+
+        const { filePath, info } = await downloadYouTube(ytUrl, MUSIC_DIR);
+
+        const queueItem: QueueItem = {
+          id: `sp_${track.id}_${yt.id}`,
+          title: track.title || info.title,
+          artist: track.artist || info.artist,
+          duration: track.durationMs ? Math.round(track.durationMs / 1000) : info.duration,
+          filePath,
+          source: 'youtube',
+          sourceUrl: track.spotifyUrl,
+        };
+
+        bot.queue.add(queueItem);
+        this.saveMusicRequest(bot, queueItem);
+
+        if (bot.status !== 'playing' && bot.status !== 'paused') {
+          bot.queue.playAt(bot.queue.length - 1);
+          await bot.play(queueItem);
+
+          this.reply(
+            bot,
+            userClid,
+            `Now playing: ${queueItem.artist} - ${queueItem.title}`,
+          );
+        } else {
+          this.reply(
+            bot,
+            userClid,
+            `Queued: ${queueItem.artist} - ${queueItem.title} (position #${bot.queue.length})`,
+          );
+        }
+
+        success++;
+      } catch (err: any) {
+        this.reply(
+          bot,
+          userClid,
+          `Failed [${i + 1}/${tracks.length}]: ${track.artist} - ${track.title} | ${err.message}`,
+        );
+      }
+    }
+
+    this.reply(bot, userClid, `Spotify done: ${success}/${tracks.length} added.`);
+  }
+ private async handlePlay(bot: VoiceBot, userClid: number, args: string): Promise<void> {
     if (!args) {
       if (bot.status === 'paused') {
         bot.resume();
