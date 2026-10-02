@@ -7,7 +7,7 @@ import { StreamSignaling, type ActiveStream, type SignalingMessage } from './str
 import { SidecarClient } from './streaming/sidecar-client.js';
 import { SidecarProcess, type SidecarConfig } from './streaming/sidecar-process.js';
 import { STREAM_PRESETS, DEFAULT_PRESET, type VideoViewerInfo, type VideoStreamStatus } from './streaming/types.js';
-import { getCookieArgs } from './audio/youtube.js';
+import { getCookieArgs, getYouTubeAudioStream } from './audio/youtube.js';
 import { spawn } from 'child_process';
 
 /** Resolve a YouTube/yt-dlp-compatible URL to a direct stream URL */
@@ -54,6 +54,9 @@ function resolveVideoUrl(url: string, maxHeight: number = 720): Promise<string> 
 
 export type VoiceBotStatus = 'stopped' | 'starting' | 'connected' | 'playing' | 'paused' | 'error';
 
+/** Queue auto-advance gives up after this many tracks in a row fail to start. */
+const MAX_CONSECUTIVE_TRACK_FAILURES = 3;
+
 export interface PlaybackProgress {
   position: number;  // seconds
   duration: number;  // seconds
@@ -93,6 +96,13 @@ export class VoiceBot extends EventEmitter {
   private pausedAtFrame: number = 0;
   private loopEpoch: number = 0;
 
+  // Every play()/playStream() call takes a new request number. Starting a
+  // YouTube track takes seconds (yt-dlp, then FFmpeg's first bytes), so a
+  // newer play, skip or stop can arrive meanwhile. A call whose number is no
+  // longer current has been superseded and must not touch playback state.
+  private playRequest: number = 0;
+  private loadingRequest: number = 0;
+
   private lastVoiceSendAt = 0;       // performance.now() timestamp
   private lastVoiceLogAt = 0;        // rate limit logs
 
@@ -108,6 +118,7 @@ export class VoiceBot extends EventEmitter {
   private streamChunks: Buffer[] = [];
   private streamChunksSize: number = 0;
   private streamStartTime: number = 0;
+  private pausedStreamPosition: number = 0;
 
   // Nickname "now playing" state
   private _originalNickname: string;
@@ -147,6 +158,7 @@ export class VoiceBot extends EventEmitter {
     });
 
     this.client.on('disconnected', () => {
+      this.cancelPendingPlay();
       this.stopIcyPolling();
       this.stopPlayback();
       this._status = 'stopped';
@@ -197,12 +209,27 @@ export class VoiceBot extends EventEmitter {
     return this._manuallyStopped;
   }
 
+  /**
+   * True while a track is being prepared but has not started yet. The status
+   * still reads 'connected' then, so callers that start playback only when the
+   * bot is idle must check this too.
+   */
+  get isLoadingTrack(): boolean {
+    return this.loadingRequest !== 0 && this.loadingRequest === this.playRequest;
+  }
+
   get playbackProgress(): PlaybackProgress | null {
     if (!this._nowPlaying) return null;
     if (this._isStreaming) {
       return {
         position: (Date.now() - this.streamStartTime) / 1000,
-        duration: 0, // Live stream — no known duration
+        duration: this._nowPlaying.duration ?? 0,
+      };
+    }
+    if (this._status === 'paused' && this.isStreamedItem(this._nowPlaying)) {
+      return {
+        position: this.pausedStreamPosition,
+        duration: this._nowPlaying.duration ?? 0,
       };
     }
     if (this.pcmFrames.length === 0) return null;
@@ -332,6 +359,7 @@ export class VoiceBot extends EventEmitter {
 
   async stop(): Promise<void> {
     this._manuallyStopped = true;
+    this.cancelPendingPlay();
     this.stopIcyPolling();
     this.resetNickname();
     this.stopPlayback();
@@ -365,6 +393,14 @@ export class VoiceBot extends EventEmitter {
       throw new Error('Bot is not connected');
     }
 
+    // YouTube queue entries store only the stable watch URL. Resolve and stream
+    // a fresh temporary media URL when playback begins instead of downloading.
+    if (item.source === 'youtube' && item.sourceUrl && !item.filePath) {
+      await this.playStream(item);
+      return;
+    }
+
+    const request = this.beginPlayRequest();
     this.stopIcyPolling();
     this.stopPlayback();
     this._nowPlaying = item;
@@ -375,10 +411,14 @@ export class VoiceBot extends EventEmitter {
 
     try {
       const pcmData = await this.pipeline.toPcm(item.filePath);
+      if (request !== this.playRequest) return; // superseded while decoding
+      this.finishPlayRequest(request);
       this.pcmFrames = this.pipeline.splitFrames(pcmData);
       this.frameIndex = 0;
       this.startPlaybackLoop();
     } catch (err) {
+      if (request !== this.playRequest) return;
+      this.finishPlayRequest(request);
       this._status = 'connected';
       this._nowPlaying = null;
       this.emit('statusChange', this._status);
@@ -386,60 +426,184 @@ export class VoiceBot extends EventEmitter {
     }
   }
 
-  async playStream(item: QueueItem): Promise<void> {
+  async playStream(item: QueueItem, startAtSeconds: number = 0): Promise<void> {
     if (this._status !== 'connected' && this._status !== 'playing' && this._status !== 'paused') {
       throw new Error('Bot is not connected');
     }
-    if (!item.streamUrl) {
-      throw new Error('No streamUrl provided');
+    const originalUrl = item.source === 'youtube' ? item.sourceUrl : item.streamUrl;
+    if (!originalUrl) {
+      throw new Error(item.source === 'youtube' ? 'No YouTube source URL provided' : 'No streamUrl provided');
     }
+
+    const request = this.beginPlayRequest();
+
+    // YouTube CDN URLs expire, so resolve immediately before every play/replay.
+    let resolvedStream: { url: string; httpHeaders: Record<string, string> };
+    try {
+      resolvedStream = item.source === 'youtube'
+        ? await getYouTubeAudioStream(originalUrl)
+        : { url: originalUrl, httpHeaders: {} };
+    } catch (err) {
+      if (request !== this.playRequest) return;
+      this.finishPlayRequest(request);
+      throw err;
+    }
+    // A newer play, skip or stop arrived while yt-dlp was resolving. Starting
+    // now would cut off whatever that newer request started.
+    if (request !== this.playRequest) return;
+    this.finishPlayRequest(request);
 
     this.stopIcyPolling();
     this.stopPlayback();
     this._nowPlaying = item;
     this._isStreaming = true;
     this._status = 'playing';
-    this.streamStartTime = Date.now();
+    this.pausedStreamPosition = 0;
+    this.streamStartTime = Date.now() - (startAtSeconds * 1000);
     this.emit('statusChange', this._status);
     this.emit('nowPlaying', item);
     this.updateNowPlayingNickname(item.title);
-    this.startIcyPolling(item.streamUrl);
+    if (item.source === 'radio') {
+      this.startIcyPolling(originalUrl);
+    }
 
     try {
-      const stream = await this.pipeline.toPcmStream(item.streamUrl);
+      const stream = await this.pipeline.toPcmStream(
+        resolvedStream.url,
+        item.source === 'radio' ? 0 : startAtSeconds,
+        resolvedStream.httpHeaders,
+      );
+      if (request !== this.playRequest) {
+        // Superseded during URL validation; this FFmpeg was never registered.
+        stream.kill();
+        return;
+      }
       this.streamKill = stream.kill;
       this.streamChunks = [];
       this.streamChunksSize = 0;
 
       const epoch = ++this.loopEpoch;
-      let framesSent = 0;
-      const startTime = performance.now();
+      let inputEnded = false;
+      let streamError: Error | null = null;
+      let stderr = '';
+      let pcmBytes = 0;
+      // How far into the track FFmpeg got, for logs when a stream stops early.
+      const reachedSeconds = () =>
+        (item.source === 'radio' ? 0 : startAtSeconds) + (pcmBytes / BYTES_PER_FRAME) * (FRAME_MS / 1000);
+      let startupSettled = false;
+      let resolveStartup!: () => void;
+      let rejectStartup!: (err: Error) => void;
+      const startup = new Promise<void>((resolve, reject) => {
+        resolveStartup = resolve;
+        rejectStartup = reject;
+      });
+      const startupTimeout = setTimeout(() => {
+        if (!startupSettled) {
+          startupSettled = true;
+          rejectStartup(new Error('Timed out waiting for FFmpeg to produce YouTube audio'));
+        }
+      }, 20_000);
 
+      // Startup is settled before the epoch checks below. If this stream is
+      // superseded before its first bytes, its handlers would otherwise return
+      // early forever, the 20 s timeout would fire, and the catch block below
+      // would run against the newer track.
       stream.stdout.on('data', (chunk: Buffer) => {
+        if (!startupSettled) {
+          startupSettled = true;
+          clearTimeout(startupTimeout);
+          resolveStartup();
+        }
         if (epoch !== this.loopEpoch) return;
         this.streamChunks.push(chunk);
         this.streamChunksSize += chunk.length;
+        pcmBytes += chunk.length;
       });
 
-      stream.process.on('close', () => {
+      stream.stderr.on('data', (chunk: Buffer) => {
+        const text = chunk.toString();
+        stderr = (stderr + text).slice(-2_000);
+        // FFmpeg recovers from these on its own; log them so a stream that
+        // keeps dropping can be told apart from one that simply ended.
+        for (const line of text.split(/\r?\n/)) {
+          if (/will reconnect/i.test(line)) {
+            console.warn(`[VoiceBot ${this.config.id}] "${item.title}" at ${reachedSeconds().toFixed(1)}s: ${line.trim()}`);
+          }
+        }
+      });
+
+      stream.process.on('close', (code) => {
+        if (epoch !== this.loopEpoch) {
+          if (!startupSettled) {
+            startupSettled = true;
+            clearTimeout(startupTimeout);
+            rejectStartup(new Error('FFmpeg stream was replaced before producing audio'));
+          }
+          return;
+        }
+        inputEnded = true;
+        const details = stderr.trim().split(/\r?\n/).slice(-2).join(' ');
+        const reached = reachedSeconds();
+        const duration = item.source === 'radio' ? 0 : (item.duration ?? 0);
+        const at = `at ${reached.toFixed(1)}s${duration ? ` of ${duration}s` : ''}`;
+        if (code !== 0) {
+          streamError = new Error(`FFmpeg stream exited with code ${code} ${at}${details ? `: ${details}` : ''}`);
+        } else if (!startupSettled) {
+          streamError = new Error('FFmpeg closed before producing any audio');
+        } else if (duration && reached < duration - 5) {
+          // A clean exit well before the end means the source stopped
+          // sending; the queue advances as if the track had finished.
+          console.warn(`[VoiceBot ${this.config.id}] "${item.title}" ended early ${at}${details ? `: ${details}` : ''}`);
+        }
+        if (streamError && !startupSettled) {
+          startupSettled = true;
+          clearTimeout(startupTimeout);
+          rejectStartup(streamError);
+        }
+      });
+
+      stream.process.on('error', (err) => {
+        if (epoch === this.loopEpoch) {
+          inputEnded = true;
+          streamError = err;
+        }
+        if (!startupSettled) {
+          startupSettled = true;
+          clearTimeout(startupTimeout);
+          rejectStartup(err);
+        }
+      });
+
+      const finishStream = () => {
         if (epoch !== this.loopEpoch) return;
+
         this.client.sendVoiceStop();
+        this.clearTimer();
         this._isStreaming = false;
         this.streamKill = null;
+        this.streamChunks = [];
+        this.streamChunksSize = 0;
         this._nowPlaying = null;
         this._status = 'connected';
         this.emit('statusChange', this._status);
         this.emit('trackEnd', item);
-      });
 
-      stream.process.on('error', (err) => {
-        if (epoch !== this.loopEpoch) return;
-        this._isStreaming = false;
-        this.streamKill = null;
-        this._status = 'error';
-        this.emit('error', err);
-        this.emit('statusChange', this._status);
-      });
+        if (streamError) {
+          this.emit('error', streamError);
+        }
+
+        // Radio is open-ended and should stop on disconnect. Finite streamed
+        // tracks participate in repeat and queue advancement like local files.
+        if (item.source === 'radio') {
+          this.resetNickname();
+          return;
+        }
+        if (this.queue.repeat === 'track') {
+          this.play(item).catch((err) => this.emit('error', err));
+          return;
+        }
+        this.playNextQueued();
+      };
 
       let nextDue = performance.now() + 200; // initial buffer delay
 
@@ -467,6 +631,12 @@ export class VoiceBot extends EventEmitter {
           this.sendVoiceFrame(opusFrame);
         }
 
+        // FFmpeg has closed and all complete PCM frames have been delivered.
+        if (inputEnded && this.streamChunksSize < BYTES_PER_FRAME) {
+          finishStream();
+          return;
+        }
+
         // Next slot
         nextDue += FRAME_MS;
 
@@ -485,9 +655,12 @@ export class VoiceBot extends EventEmitter {
       };
 
       this.playbackTimer = setTimeout(tick, 200);
+      await startup;
     } catch (err) {
-      this._isStreaming = false;
-      this.streamKill = null;
+      // Only the current request may tear down playback. A superseded one
+      // would otherwise kill the FFmpeg and timer of the track that replaced it.
+      if (request !== this.playRequest) return;
+      this.stopPlayback();
       this._status = 'connected';
       this._nowPlaying = null;
       this.emit('statusChange', this._status);
@@ -497,6 +670,20 @@ export class VoiceBot extends EventEmitter {
 
   pause(): void {
     if (this._status !== 'playing') return;
+
+    if (this._isStreaming && this._nowPlaying) {
+      // resume() restarts the stream with a new request; a start still in
+      // progress must not overwrite the paused state when it settles.
+      this.cancelPendingPlay();
+      this.pausedStreamPosition = Math.max(0, (Date.now() - this.streamStartTime) / 1000);
+      this.stopIcyPolling();
+      this.stopPlayback();
+      this.client.sendVoiceStop();
+      this._status = 'paused';
+      this.emit('statusChange', this._status);
+      return;
+    }
+
     this.pausedAtFrame = this.frameIndex;
     this.clearTimer();
     this.client.sendVoiceStop();
@@ -506,6 +693,14 @@ export class VoiceBot extends EventEmitter {
 
   resume(): void {
     if (this._status !== 'paused') return;
+
+    if (this.isStreamedItem(this._nowPlaying)) {
+      const item = this._nowPlaying;
+      const startAt = item.source === 'radio' ? 0 : this.pausedStreamPosition;
+      this.playStream(item, startAt).catch((err) => this.emit('error', err));
+      return;
+    }
+
     this.frameIndex = this.pausedAtFrame;
     this._status = 'playing';
     this.emit('statusChange', this._status);
@@ -514,6 +709,17 @@ export class VoiceBot extends EventEmitter {
 
   seek(seconds: number): void {
     if (this._status !== 'playing' && this._status !== 'paused') return;
+
+    if (this.isStreamedItem(this._nowPlaying) && this._nowPlaying.source !== 'radio') {
+      const item = this._nowPlaying;
+      const target = Math.max(0, Math.min(seconds, item.duration || seconds));
+      if (this._status === 'paused') {
+        this.pausedStreamPosition = target;
+      } else {
+        this.playStream(item, target).catch((err) => this.emit('error', err));
+      }
+      return;
+    }
     if (this.pcmFrames.length === 0) return;
 
     const targetFrame = Math.max(0, Math.min(
@@ -537,21 +743,18 @@ export class VoiceBot extends EventEmitter {
   }
 
   skip(): void {
+    this.cancelPendingPlay();
     this.stopIcyPolling();
     this.stopPlayback();
     this._nowPlaying = null;
     this._status = 'connected';
     this.emit('statusChange', this._status);
 
-    const next = this.queue.next();
-    if (next) {
-      this.play(next).catch((err) => this.emit('error', err));
-    } else {
-      this.resetNickname();
-    }
+    this.playNextQueued();
   }
 
   previous(): void {
+    this.cancelPendingPlay();
     this.stopIcyPolling();
     this.stopPlayback();
     this._nowPlaying = null;
@@ -567,15 +770,64 @@ export class VoiceBot extends EventEmitter {
   }
 
   stopAudio(): void {
+    this.cancelPendingPlay();
     this.stopIcyPolling();
     this.stopPlayback();
     this.client.sendVoiceStop();
     this._nowPlaying = null;
+    this.pausedStreamPosition = 0;
     this.resetNickname();
     if (this._status === 'playing' || this._status === 'paused') {
       this._status = 'connected';
       this.emit('statusChange', this._status);
     }
+  }
+
+  /** Start a play request; any request still in progress is superseded. */
+  private beginPlayRequest(): number {
+    this.loadingRequest = ++this.playRequest;
+    return this.playRequest;
+  }
+
+  /** The request has stopped loading: it is now playing, or it failed. */
+  private finishPlayRequest(request: number): void {
+    if (this.loadingRequest === request) this.loadingRequest = 0;
+  }
+
+  /** Abandon a play request that is still loading (stop, skip, pause, disconnect). */
+  private cancelPendingPlay(): void {
+    this.playRequest++;
+    this.loadingRequest = 0;
+  }
+
+  /**
+   * Advance the queue and start the next track. A track that fails to start
+   * (yt-dlp error, unavailable video, FFmpeg timeout, missing file) is
+   * reported and skipped, so one bad entry does not end the whole queue.
+   */
+  private playNextQueued(failures: number = 0): void {
+    const next = this.queue.next();
+    if (!next) {
+      this.resetNickname();
+      return;
+    }
+
+    const attempt = this.play(next);
+    const request = this.playRequest;
+    attempt.catch((err) => {
+      this.emit('error', err);
+      // A newer play, skip, stop or disconnect owns playback now.
+      if (request !== this.playRequest || this._status !== 'connected') return;
+
+      const failed = failures + 1;
+      if (failed >= Math.min(MAX_CONSECUTIVE_TRACK_FAILURES, this.queue.length)) {
+        console.warn(`[VoiceBot ${this.config.id}] ${failed} queued track(s) in a row failed to start; stopping the queue`);
+        this.resetNickname();
+        return;
+      }
+      console.warn(`[VoiceBot ${this.config.id}] Skipping "${next.title}" after it failed to start`);
+      this.playNextQueued(failed);
+    });
   }
 
   private takeFromStreamChunks(n: number): Buffer | null {
@@ -601,6 +853,10 @@ export class VoiceBot extends EventEmitter {
 
     this.streamChunksSize -= n;
     return out;
+  }
+
+  private isStreamedItem(item: QueueItem | null): item is QueueItem {
+    return !!item && (item.source === 'radio' || (item.source === 'youtube' && !!item.sourceUrl && !item.filePath));
   }
 
   private sendVoiceFrame(opusFrame: Buffer): void {
@@ -690,9 +946,7 @@ export class VoiceBot extends EventEmitter {
           return;
         }
 
-        const next = this.queue.next();
-        if (next) this.play(next).catch((err) => this.emit('error', err));
-        else this.resetNickname();
+        this.playNextQueued();
         return;
       }
 

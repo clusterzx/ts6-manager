@@ -51,7 +51,8 @@ Get started quickly with pre-built flow templates. Covers common use cases like 
 ### Music Bots
 - Multiple bots per server, each with independent queue and playback
 - Radio station streaming with ICY metadata and live title updates
-- YouTube playback via yt-dlp (search, download, queue)
+- Direct YouTube audio streaming via yt-dlp (search, play, and queue without downloading)
+- Optional YouTube downloads for tracks you want to keep in the local music library
 - Music library management (upload, organize, playlists)
 - Volume control, pause, skip, previous, shuffle, repeat
 - Stereo audio support with stable 20ms pacing
@@ -141,6 +142,8 @@ The backend proxies all TeamSpeak API calls. The frontend never has direct acces
 **Backend:** Node.js, Express, Prisma (SQLite), JWT authentication, WebQuery HTTP client, SSH event listener
 
 **Voice/Audio:** Custom TS3 voice protocol client (UDP), Opus encoding, FFmpeg, yt-dlp
+
+The backend Docker image includes an automatic YouTube Proof-of-Origin token provider. This is required by some YouTube media endpoints and prevents the common `HTTP 403: Forbidden` playback failure. Rebuild the backend image after upgrading so the provider and its matching plugin are installed together.
 
 **Video Streaming:** Go sidecar with Pion WebRTC v4, RTCP Sender Reports for A/V sync
 
